@@ -1,22 +1,14 @@
 const express = require('express');
 const cors    = require('cors');
 const path    = require('path');
-const sqlite3 = require('sqlite3').verbose();
+const low     = require('lowdb');
+const FileSync = require('lowdb/adapters/FileSync');
 const app     = express();
 
-const dbPath = process.env.DB_PATH || path.join(__dirname, 'flood.db');
-const db = new sqlite3.Database(dbPath);
+const adapter = new FileSync('db.json');
+const db      = low(adapter);
 
-db.serialize(() => {
-  db.run(`CREATE TABLE IF NOT EXISTS readings (
-    id        INTEGER PRIMARY KEY AUTOINCREMENT,
-    location  TEXT    NOT NULL,
-    level     REAL    NOT NULL,
-    raw       INTEGER,
-    status    TEXT,
-    timestamp DATETIME DEFAULT (datetime('now','localtime'))
-  )`);
-});
+db.defaults({ readings: [] }).write();
 
 app.use(cors());
 app.use(express.json());
@@ -27,31 +19,31 @@ app.post('/api/reading', (req, res) => {
   if (!location || level === undefined)
     return res.status(400).json({ error: 'missing fields' });
 
-  db.run(`INSERT INTO readings (location, level, raw, status) VALUES (?,?,?,?)`,
-    [location, level, raw || 0, status || ''],
-    (err) => {
-      if (err) return res.status(500).json({ error: err.message });
-      console.log(`${location}: ${level}% - ${status}`);
-      res.json({ ok: true });
-    });
+  db.get('readings').push({
+    id: Date.now(),
+    location, level, raw: raw||0, status: status||'',
+    timestamp: new Date().toISOString()
+  }).write();
+
+  console.log(`${location}: ${level}% - ${status}`);
+  res.json({ ok: true });
 });
 
 app.get('/api/latest', (req, res) => {
-  db.all(`SELECT * FROM readings WHERE id IN (
-    SELECT MAX(id) FROM readings GROUP BY location
-  ) ORDER BY location`, [], (err, rows) => {
-    if (err) return res.status(500).json({ error: err.message });
-    res.json(rows);
+  const readings = db.get('readings').value();
+  const latest = {};
+  readings.forEach(r => {
+    if (!latest[r.location] || r.id > latest[r.location].id)
+      latest[r.location] = r;
   });
+  res.json(Object.values(latest));
 });
 
 app.get('/api/history/:location', (req, res) => {
-  db.all(`SELECT * FROM readings WHERE location = ?
-    ORDER BY timestamp DESC LIMIT 50`,
-    [req.params.location], (err, rows) => {
-    if (err) return res.status(500).json({ error: err.message });
-    res.json(rows);
-  });
+  const rows = db.get('readings')
+    .filter({ location: req.params.location })
+    .takeRight(50).value();
+  res.json(rows.reverse());
 });
 
 app.listen(process.env.PORT || 3000, '0.0.0.0', () => {
